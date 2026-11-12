@@ -108,7 +108,14 @@ The isovalue (deferred) will interact with this choice: with an offset the radiu
 ## 5. Gather
 
 - **Neighbour leaves first.** Version 1: at CTA start, 27 threads each `probeLeaf` one neighbour
-  origin into shared memory (the pattern of `util/cuda/Morphology.cuh:728`). Later: fill the global
+  origin into shared memory (the pattern of `util/cuda/Morphology.cuh:728`). The lookups are issued
+  before the CTA lists its candidates, not between the listing and the gather. A lookup descends the
+  tree, each read waiting for the one before it, so it is almost all waiting; the listing waits too,
+  on the first reads of the leaf's masks and distances. Neither needs the other's result, so issued
+  in this order the two waits overlap. With the lookup after the listing they add up: on an RTX 5090
+  (hairball, 3.2 billion voxels, `W = 2`) the lookup then costs about 25 ms per round by itself,
+  against about 9 ms when issued first. The recompute pass (section 14) orders its CTA the same
+  way. Later: fill the global
   neighbour table once per grid, since topology never changes during the sweeps and other halo
   operations (the interior distance recompute, nesting) need the same table. Store indices, not
   pointers: half the size, and position-independent.
@@ -125,12 +132,25 @@ The isovalue (deferred) will interact with this choice: with an offset the radiu
   });
   ```
 
-- **Thread mapping: lexicographic, z fastest.** Cell `c = threadIdx.x, threadIdx.x + 512, ...`,
-  decomposed as `(ti, tj, tk)` with constant divisors. With `tk` fastest, consecutive lanes follow
-  each source leaf's memory order (`i·64 + j·8 + k`) within a row, so a warp sees at most three
-  interleaved, nearly sequential streams (the `-z` leaf, the middle leaf, the `+z` leaf). The
-  neighbour index and local offset are arithmetic (`(t >= H) + (t >= H + 8)` per axis; local
-  coordinate `(t - H) & 7`), with no geometric branches.
+- **Thread mapping: one thread per row segment.** A z-row of the tile crosses three leaves: `H`
+  cells of the `-z` leaf, the 8 of the middle leaf, and `H` of the `+z` leaf. Each of these
+  `3·(8 + 2H)²` segments (588 at `H = 3`) is gathered by one thread. Voxel `(x, y, z)` of a leaf is
+  bit `8y + z` of mask word `x`, so the voxels of a segment are consecutive bits of one word, and
+  the values of its active voxels are consecutive in the UDF. The thread therefore reads the
+  certified word and the value word once, computes the index of the segment's first value once
+  (`mOffset`, the packed prefix sum, one popcount, as `ValueOnIndex::getValue` does), and then
+  reads up to 8 consecutive values. The neighbour index is arithmetic (`(t >= H) + (t >= H + 8)`
+  per axis; local coordinate `(t - H) & 7`), with no geometric branches.
+
+  Version 1 first mapped a thread to a cell (`c = threadIdx.x, threadIdx.x + 512, ...`), which
+  repeats the mask test and the index computation for every cell. On an RTX 5090 (hairball,
+  3.2 billion voxels, `W = 2`) the gather of one sweep round took 136 ms per cell and 83 ms per
+  segment, and the gather of the recompute pass (`H = 5`) 230 ms and 90 ms.
+- **Every cell issues its read.** A cell that is not certified reads slot 0 and discards the value,
+  instead of skipping the read. With a branch per cell the reads of a segment go out one after
+  another, each waiting for the branch before it; without it they go out together. This matters as
+  much as the segments: at `H = 3`, segments with a branch per cell took 123 ms, against 83 ms
+  without.
 - **Why not read whole neighbour leaves and shuffle:** coalescing is about the number of 32-byte
   sectors touched, not per-thread contiguity. `±x` and `±y` slabs touch 3/8 of a leaf's sectors;
   `±z` slabs touch the same sectors as full rows. So direct slab reads never touch more sectors than
@@ -503,6 +523,13 @@ there is no early success, only a running minimum, so the mapping flips:
   leaves the loop when `__all_sync` says every lane is past its cutoff, checked every 16 taps.
   Voxels in one warp are spatially close and of similar depth, so lanes should finish at similar
   points.
+- **A stopped lane still reads the tile**, and discards the value (`best = stopped ? best : lower`),
+  rather than guarding the read with `if (!stopped)`. A lane without a voxel reads around a voxel
+  of the leaf, so that it stays inside the tile. Written with the guard, the loop compiled to a
+  branch per tap in some builds and to straight-line code in others, depending on unrelated code
+  in the same kernel; without the guard it is always straight-line, and the reads of several taps
+  go out together. On an RTX 5090 the scan took 191 ms (straight-line by luck) or 266 ms (a branch
+  per tap) with the guard, and 86–97 ms without it (hairball, 3.2 billion voxels, `W = 2`).
 - **Tap lengths** are stored rounded up, as in the sweep. Here that can only make `|φ|` larger by
   at most one ulp, which is conservative for inclusion.
 

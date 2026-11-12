@@ -381,37 +381,81 @@ __device__ inline ::cuda::atomic_ref<T, ::cuda::thread_scope_device> atomicRef(c
     return ::cuda::atomic_ref<T, ::cuda::thread_scope_device>(const_cast<T&>(word));
 }
 
-/// @brief Block-wide: finds the 27 leaves around leaf leafID, one per tile region with the leaf itself at
-///        [1][1][1], as leaf indices in sNeighbourIDs, or UINT32_MAX where there is none; then gathers its halo
-///        tile into sTile, cell c holding r (the distance to the surface in voxels) if its voxel is on in
-///        d_certifiedMasks and -inf if not. d_udf is read at certified voxels only. The masks are read with
-///        relaxed atomics, since during a sweep other blocks of the same launch write them. Ends with a
-///        __syncthreads().
-template <typename BuildT, int Halo>
-__device__ void gatherTile(const NanoGrid<BuildT>* d_grid, uint32_t leafID, const float* d_udf, float voxelSize,
-                           const Mask<3>* d_certifiedMasks, uint32_t (&sNeighbourIDs)[3][3][3], float* sTile)
+/// @brief The first 27 threads of the block find the 27 leaves around leaf leafID, one per tile region with the
+///        leaf itself at [1][1][1], as leaf indices in sNeighbourIDs, or UINT32_MAX where there is none.
+/// @note A kernel calls this before it lists the voxels of its leaf. A lookup descends the tree, each read
+///       waiting for the one before it, and the listing waits on the first reads of the leaf; neither needs
+///       the other, so issued in this order the two waits overlap instead of adding up.
+template <typename BuildT>
+__device__ void findNeighbours(const NanoGrid<BuildT>* d_grid, uint32_t leafID, uint32_t (&sNeighbourIDs)[3][3][3])
 {
-    using TileT = HaloTile<BuildT, Halo>;
-    using LeafT = typename TileT::LeafT;
     const auto* firstLeaf = d_grid->tree().template getFirstNode<0>();
     const int   tID       = int(threadIdx.x);
     if (tID < 27) {
-        const int  i = tID / 9, j = tID / 3 % 3, k = tID % 3, dim = int(LeafT::DIM);
+        const int  i = tID / 9, j = tID / 3 % 3, k = tID % 3, dim = int(NanoLeaf<BuildT>::DIM);
         const auto neighbour = d_grid->tree().root().probeLeaf(
             firstLeaf[leafID].origin().offsetBy((i - 1) * dim, (j - 1) * dim, (k - 1) * dim));
         sNeighbourIDs[i][j][k] = neighbour ? uint32_t(neighbour - firstLeaf) : UINT32_MAX;
     }
+}
+
+/// @brief Block-wide: gathers the halo tile of a leaf into sTile from the 27 leaves that findNeighbours() put in
+///        sNeighbourIDs, cell c holding r (the distance to the surface in voxels) if its voxel is on in
+///        d_certifiedMasks and -inf if not. Of the voxels, d_udf is read at the certified ones only. The masks are
+///        read with relaxed atomics, since during a sweep other blocks of the same launch write them. Starts and
+///        ends with a __syncthreads().
+/// @details A z-row of the tile crosses three leaves: Halo cells of the leaf below, the 8 of the leaf in the
+///          middle and Halo of the leaf above. Each thread gathers one such segment. Voxel (x, y, z) of a leaf is
+///          bit 8y + z of word x of its masks, so the voxels of a segment are consecutive bits of one word, and
+///          the values of its active voxels are consecutive: the masks and the index of the first value are
+///          worked out once per segment.
+template <typename BuildT, int Halo>
+__device__ void gatherTile(const NanoGrid<BuildT>* d_grid, const float* d_udf, float voxelSize,
+                           const Mask<3>* d_certifiedMasks, const uint32_t (&sNeighbourIDs)[3][3][3], float* sTile)
+{
+    static_assert(BuildTraits<BuildT>::is_onindex, "gatherTile computes value indices as a ValueOnIndex leaf does");
+    using TileT = HaloTile<BuildT, Halo>;
+    using LeafT = typename TileT::LeafT;
+    constexpr int dim = int(LeafT::DIM);
+    const auto* firstLeaf = d_grid->tree().template getFirstNode<0>();
+    const int   tID       = int(threadIdx.x);
     __syncthreads();
 
-    for (int c = tID; c < TileT::SIZE; c += int(blockDim.x)) {
-        const int i = c / (TileT::DIM * TileT::DIM), j = c / TileT::DIM % TileT::DIM, k = c % TileT::DIM;
-        const uint32_t neighbourID = sNeighbourIDs[TileT::regionOf(i)][TileT::regionOf(j)][TileT::regionOf(k)];
-        const uint32_t n = LeafT::CoordToOffset(Coord(i - Halo, j - Halo, k - Halo));
-        float r = -INFINITY;
-        if (neighbourID != UINT32_MAX &&
-            (atomicRef(d_certifiedMasks[neighbourID].words()[n >> 6]).load(::cuda::memory_order_relaxed) >> (n & 63) & 1))
-            r = d_udf[firstLeaf[neighbourID].getValue(n)] / voxelSize;
-        sTile[c] = r;
+    for (int s = tID; s < 3 * TileT::DIM * TileT::DIM; s += int(blockDim.x)) {
+        const int row = s / 3, region = s % 3, i = row / TileT::DIM, j = row % TileT::DIM;
+        const int first = region == 0 ? 0 : region == 1 ? Halo : Halo + dim; // tile z of the segment's first cell
+        const int count = region == 1 ? dim : Halo;                          // cells of the segment
+        const uint32_t neighbourID = sNeighbourIDs[TileT::regionOf(i)][TileT::regionOf(j)][region];
+        float*   cells = sTile + row * TileT::DIM + first;
+        uint32_t certified = 0, active = 0; // bit z: cell z of the segment
+        uint64_t firstIndex = 0;            // value index of the segment's first active voxel
+        if (neighbourID != UINT32_MAX) {
+            const uint32_t word  = uint32_t(i - Halo) & 7u;
+            const uint32_t shift = 8u * (uint32_t(j - Halo) & 7u) + uint32_t(region == 0 ? dim - Halo : 0);
+            const uint64_t certifiedWord =
+                atomicRef(d_certifiedMasks[neighbourID].words()[word]).load(::cuda::memory_order_relaxed);
+            certified = uint32_t(certifiedWord >> shift) & ((1u << count) - 1u);
+            if (certified) { // a certified voxel is active
+                const auto&    leaf      = firstLeaf[neighbourID];
+                const uint64_t valueWord = leaf.valueMask().words()[word];
+                // As NanoLeaf<ValueOnIndex>::getValue counts the active voxels before one
+                firstIndex = leaf.data()->mOffset + util::countOn(valueWord & ((uint64_t(1) << shift) - 1u));
+                if (word) firstIndex += leaf.data()->mPrefixSum >> (9u * (word - 1u)) & 511u;
+                active = uint32_t(valueWord >> shift);
+            }
+        }
+        // Every cell issues a read, a cell that is not certified of slot 0 (the background), which it discards:
+        // without a branch per cell, the reads of a segment are issued together instead of one after another
+        float    values[dim];
+        uint32_t before = 0; // active voxels of the segment before cell z
+        #pragma unroll
+        for (int z = 0; z < dim; ++z) {
+            values[z] = d_udf[(certified >> z & 1u) ? firstIndex + before : 0u];
+            before += active >> z & 1u;
+        }
+        #pragma unroll
+        for (int z = 0; z < dim; ++z)
+            if (z < count) cells[z] = (certified >> z & 1u) ? values[z] / voxelSize : -INFINITY;
     }
     __syncthreads();
 }
@@ -431,18 +475,21 @@ struct SweepSettings
 ///        yet, at least minRadius from the surface) from the certified voxels within reach, using the taps
 ///        of a halo tile with Halo voxels beyond each face of the leaf.
 /// @details Block b processes leaf d_worklist[b], and skips it if it has no candidates. Otherwise it
-///          lists the candidates, gathers the halo tile, cell c holding r (the distance to the surface) if
-///          its voxel is certified and -inf if not, then tests each candidate against its taps, one warp per
-///          candidate and one lane per tap, until one certifies it. Certifications are written into the tile
-///          after each test of all candidates, so the next test can use them, until a test certifies nothing
-///          or maxLocalIterations is reached; what remains is left to the next round.
+///          finds its 27 neighbour leaves, lists the candidates, gathers the halo tile, cell c holding r (the
+///          distance to the surface) if its voxel is certified and -inf if not, then tests each candidate
+///          against its taps, one warp per candidate and one lane per tap, until one certifies it.
+///          Certifications are written into the tile after each test of all candidates, so the next test can
+///          use them, until a test certifies nothing or maxLocalIterations is reached; what remains is left to
+///          the next round.
 ///          The tile is gathered from d_readMasks and new certifications are written to d_certifiedMasks;
 ///          they are the same masks except in reference mode.
 template <typename BuildT, int Halo>
 struct SweepFunctor
 {
     static constexpr int MaxThreadsPerBlock         = NanoLeaf<BuildT>::SIZE;
-    static constexpr int MinBlocksPerMultiprocessor = 1;
+    // Asks the compiler for at most 42 registers per thread: a multiprocessor has 65536, so three blocks of 512
+    // threads fit on it only up to that; with more, only two blocks run on it at a time.
+    static constexpr int MinBlocksPerMultiprocessor = 3;
 
     using TileT = HaloTile<BuildT, Halo>;
 
@@ -466,6 +513,7 @@ struct SweepFunctor
         const uint32_t leafID = d_worklist[blockIdx.x], tID = threadIdx.x, warpID = tID >> 5, laneID = tID & 31;
         // Uniform across the block: the flag is not written for this leaf until the block is done with it
         if (!d_hasCandidates[leafID]) return;
+        findNeighbours(d_grid, leafID, sNeighbourIDs);
 
         const auto& leaf      = d_grid->tree().template getFirstNode<0>()[leafID];
         const float voxelSize = float(d_grid->voxelSize()[0]);
@@ -487,7 +535,7 @@ struct SweepFunctor
         }
 
         if (tID < Mask<3>::SIZE / 32) sNewBits[tID] = 0;
-        gatherTile<BuildT, Halo>(d_grid, leafID, d_udf, voxelSize, d_readMasks, sNeighbourIDs, sTile);
+        gatherTile<BuildT, Halo>(d_grid, d_udf, voxelSize, d_readMasks, sNeighbourIDs, sTile);
 
         for (int iteration = 0; iteration < settings.maxLocalIterations; ++iteration) {
             // Test each uncertified candidate; the tile stays unchanged during the test
@@ -614,17 +662,18 @@ static __constant__ Tap cInsideTaps[11 * 11 * 11 - 1];
 /// @brief The inside recompute pass over one leaf: every active voxel p of the leaf that is not certified gets
 ///        phi(p) = -min over certified V of (|p - V| - d_V), clamped to [-W, 0] (in voxels), written over
 ///        d_udf in world units. The pass reads d_udf at certified voxels only and writes the others.
-/// @details The block skips a leaf with no uncertified voxel. Otherwise it lists them, gathers the halo tile,
-///          cell c holding d (the UDF in voxels) if its voxel is certified and -inf if not, so that |w| - tile is
-///          +inf for the others, and gives each listed voxel a thread. A thread scans the taps, sorted by length,
-///          keeping best = min(best, |w| - d) from best = W, and stops at the first tap with |w| >= best + W:
-///          since d <= W, no later tap can lower best. All lanes read the same tap at the same time; the warp
-///          leaves the scan once every lane has stopped, checked every 16 taps.
+/// @details The block skips a leaf with no uncertified voxel. Otherwise it finds its 27 neighbour leaves, lists
+///          the uncertified voxels, gathers the halo tile, cell c holding d (the UDF in voxels) if its voxel is
+///          certified and -inf if not, so that |w| - tile is +inf for the others, and gives each listed voxel a
+///          thread. A thread scans the taps, sorted by length, keeping best = min(best, |w| - d) from best = W,
+///          and stops at the first tap with |w| >= best + W: since d <= W, no later tap can lower best. All
+///          lanes read the same tap at the same time; the warp leaves the scan once every lane has stopped,
+///          checked every 16 taps.
 template <typename BuildT, int Halo>
 struct RecomputeFunctor
 {
     static constexpr int MaxThreadsPerBlock         = NanoLeaf<BuildT>::SIZE;
-    static constexpr int MinBlocksPerMultiprocessor = 1;
+    static constexpr int MinBlocksPerMultiprocessor = 3; // three blocks per multiprocessor, as SweepFunctor
 
     using TileT = HaloTile<BuildT, Halo>;
 
@@ -641,6 +690,7 @@ struct RecomputeFunctor
 
         const uint32_t leafID = blockIdx.x, tID = threadIdx.x;
         if (!d_hasCandidates[leafID]) return;
+        findNeighbours(d_grid, leafID, sNeighbourIDs);
 
         const auto& leaf      = d_grid->tree().template getFirstNode<0>()[leafID];
         const float voxelSize = float(d_grid->voxelSize()[0]);
@@ -649,18 +699,22 @@ struct RecomputeFunctor
         int index, count;
         BlockScanT(sScanStorage).ExclusiveSum(int(uncertified), index, count);
         if (uncertified) sVoxels[index] = uint16_t(tID);
-        gatherTile<BuildT, Halo>(d_grid, leafID, d_udf, voxelSize, d_certifiedMasks, sNeighbourIDs, sTile);
+        gatherTile<BuildT, Halo>(d_grid, d_udf, voxelSize, d_certifiedMasks, sNeighbourIDs, sTile);
 
-        // Every lane takes part in the warp votes; a lane past the list has nothing to scan
+        // Every lane takes part in the warp votes; a lane past the list has nothing to scan, and reads around a
+        // voxel of the leaf so that it stays inside the tile
         const bool listed = int(tID) < count;
-        const int  centre = listed ? TileT::cellOf(sVoxels[tID]) : 0;
+        const int  centre = TileT::cellOf(listed ? sVoxels[tID] : 0);
         float best    = bandWidth;
         bool  stopped = !listed;
         for (int t = 0; t < tapCount && !__all_sync(0xFFFFFFFFu, stopped); t += TapsPerCheck)
             for (int u = t; u < min(t + TapsPerCheck, tapCount); ++u) {
                 const Tap tap = cInsideTaps[u];
                 stopped = stopped || tap.length >= best + bandWidth;
-                if (!stopped) best = fminf(best, tap.length - sTile[centre + tap.delta]);
+                // A stopped lane reads the tile too, and discards the value: without a branch per tap, the reads
+                // of several taps are issued together
+                const float lower = fminf(best, tap.length - sTile[centre + tap.delta]);
+                best = stopped ? best : lower;
             }
         if (listed) d_udf[leaf.getValue(sVoxels[tID])] = -fmaxf(best, 0.f) * voxelSize;
     }
