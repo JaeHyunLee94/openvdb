@@ -178,14 +178,14 @@ public:
     /// @brief Constructor
     /// @param d_grid device index grid of the narrow band around one connected surface, without active tiles
     /// @param d_udf unsigned distance to the surface of each active voxel, in world units, indexed by
-    ///        the grid's value index (slot 0 is the background)
+    ///        the grid's value index (slot 0 is the background); signDistances() overwrites it
     /// @param d_seedMasks one mask per leaf of the grid, in leaf order, whose on bits are the voxels known
     ///        to be outside the surface; certification starts from them
     /// @param stream optional CUDA stream (defaults to CUDA stream 0)
     /// @param resource resource instance all device memory is allocated from;
     ///        must outlive this operator (defaults to the per-type default resource)
     /// @warning Every seed voxel must be outside the surface: an inside one makes the result wrong.
-    SignCertifier(const GridT* d_grid, const float* d_udf, const Mask<3>* d_seedMasks, cudaStream_t stream = 0,
+    SignCertifier(const GridT* d_grid, float* d_udf, const Mask<3>* d_seedMasks, cudaStream_t stream = 0,
                   ResourceT& resource = nanovdb::cuda::default_resource<ResourceT>())
         : mStream(stream), mDeviceGrid(d_grid), mDeviceUDF(d_udf), mDeviceSeedMasks(d_seedMasks), mResource(&resource)
         , mTempDevicePool(resource)
@@ -238,22 +238,19 @@ public:
         return std::move(mCertifiedMasks);
     }
 
-    /// @brief Returns the certified masks of getCertifiedMasks() and a signed distance sidecar, indexed as the
-    ///        UDF: a certified voxel keeps its UDF, and every other active voxel p gets
+    /// @brief Returns the certified masks of getCertifiedMasks() and turns the UDF into a signed distance, in
+    ///        place: a certified voxel keeps its UDF, and every other active voxel p gets
     ///        phi(p) = -min over certified V of (|p - V| - d_V), clamped to [-W, 0], d_V the UDF of V; slot 0 keeps
-    ///        the background. Distances in the sidecar are in world units. Ownership of both passes to the caller.
+    ///        the background. Distances are in world units. Ownership of the masks passes to the caller.
     /// @note phi(p) is the signed distance to the boundary of the union of the certified balls, which is at
     ///       least the UDF of p for a truly inside p, and departs from it only where the balls cannot follow
     ///       the surface into narrow creases.
-    /// todo: The sidecar is a new array beside the UDF, 4 bytes more per value until the caller frees the UDF.
-    ///       For high-resolution inputs, consider an API that writes the SDF over the UDF in place: the recompute
-    ///       pass reads the UDF only at certified voxels and writes only the others.
-    std::pair<BufT<Mask<3>>, BufT<float>> getCertifiedMasksAndSDF()
+    BufT<Mask<3>> signDistances()
     {
         auto certifiedMasks = getCertifiedMasks();
-        auto sdf            = recomputeInsideDistances(certifiedMasks.data());
+        recomputeInsideDistances(certifiedMasks.data());
         cudaCheck(cudaStreamSynchronize(mStream));
-        return {std::move(certifiedMasks), std::move(sdf)};
+        return certifiedMasks;
     }
 
 private:
@@ -268,8 +265,8 @@ private:
     // Stage 3: one round of the pedantic pass over every leaf; returns whether it certified anything.
     bool processPedanticPass();
 
-    // Stage 4: the inside recompute pass; returns the signed distance sidecar of getCertifiedMasksAndSDF().
-    BufT<float> recomputeInsideDistances(const Mask<3>* d_certifiedMasks);
+    // Stage 4: the inside recompute pass; writes the signed distances of signDistances() over the UDF.
+    void recomputeInsideDistances(const Mask<3>* d_certifiedMasks);
 
     /// @brief One round: one block per dirty leaf (per leaf with a candidate if allLeaves), each certifying the
     ///        candidates of its leaf at least minRadius from the surface with the taps. Returns whether the
@@ -291,7 +288,7 @@ private:
 
     cudaStream_t   mStream{0};
     const GridT   *mDeviceGrid;
-    const float   *mDeviceUDF;
+    float         *mDeviceUDF;
     const Mask<3> *mDeviceSeedMasks;
     ResourceT     *mResource;         // non-owning
     nanovdb::cuda::TempPool<ResourceT> mTempDevicePool;
@@ -615,8 +612,8 @@ namespace certification::detail {
 static __constant__ Tap cInsideTaps[11 * 11 * 11 - 1];
 
 /// @brief The inside recompute pass over one leaf: every active voxel p of the leaf that is not certified gets
-///        phi(p) = -min over certified V of (|p - V| - d_V), clamped to [-W, 0] (in voxels), written to d_sdf
-///        in world units.
+///        phi(p) = -min over certified V of (|p - V| - d_V), clamped to [-W, 0] (in voxels), written over
+///        d_udf in world units. The pass reads d_udf at certified voxels only and writes the others.
 /// @details The block skips a leaf with no uncertified voxel. Otherwise it lists them, gathers the halo tile,
 ///          cell c holding d (the UDF in voxels) if its voxel is certified and -inf if not, so that |w| - tile is
 ///          +inf for the others, and gives each listed voxel a thread. A thread scans the taps, sorted by length,
@@ -631,8 +628,8 @@ struct RecomputeFunctor
 
     using TileT = HaloTile<BuildT, Halo>;
 
-    __device__ void operator()(const NanoGrid<BuildT>* d_grid, const float* d_udf, const Mask<3>* d_certifiedMasks,
-                               const uint32_t* d_hasCandidates, int tapCount, float bandWidth, float* d_sdf)
+    __device__ void operator()(const NanoGrid<BuildT>* d_grid, float* d_udf, const Mask<3>* d_certifiedMasks,
+                               const uint32_t* d_hasCandidates, int tapCount, float bandWidth)
     {
         using BlockScanT = cub::BlockScan<int, MaxThreadsPerBlock>;
         constexpr int TapsPerCheck = 16;
@@ -665,21 +662,16 @@ struct RecomputeFunctor
                 stopped = stopped || tap.length >= best + bandWidth;
                 if (!stopped) best = fminf(best, tap.length - sTile[centre + tap.delta]);
             }
-        if (listed) d_sdf[leaf.getValue(sVoxels[tID])] = -fmaxf(best, 0.f) * voxelSize;
+        if (listed) d_udf[leaf.getValue(sVoxels[tID])] = -fmaxf(best, 0.f) * voxelSize;
     }
 };
 
 } // namespace certification::detail
 
 template <typename BuildT, typename ResourceT>
-typename SignCertifier<BuildT, ResourceT>::template BufT<float>
-SignCertifier<BuildT, ResourceT>::recomputeInsideDistances(const Mask<3>* d_certifiedMasks)
+void SignCertifier<BuildT, ResourceT>::recomputeInsideDistances(const Mask<3>* d_certifiedMasks)
 {
-    // The certified voxels and the background keep their values, so the sidecar starts as a copy of the UDF
-    const uint64_t valueCount = util::cuda::DeviceGridTraits<BuildT>::getValueCount(mDeviceGrid);
-    BufT<float> sdf(mStream, this->ref(), valueCount, nanovdb::cuda::noInit);
-    cudaCheck(cudaMemcpyAsync(sdf.data(), mDeviceUDF, sdf.size_bytes(), cudaMemcpyDeviceToDevice, mStream));
-    if (mLeafCount == 0) return sdf;
+    if (mLeafCount == 0) return;
 
     const auto taps = certification::detail::makeTaps<BuildT, PedanticHalo>(0.f, 2.f * MaxBandWidth, false);
     constexpr int span = 2 * PedanticHalo + 1;
@@ -691,9 +683,8 @@ SignCertifier<BuildT, ResourceT>::recomputeInsideDistances(const Mask<3>* d_cert
 
     using RecomputeOp = certification::detail::RecomputeFunctor<BuildT, PedanticHalo>;
     util::cuda::operatorKernel<RecomputeOp><<<mLeafCount, RecomputeOp::MaxThreadsPerBlock, 0, mStream>>>(
-        mDeviceGrid, mDeviceUDF, d_certifiedMasks, mHasCandidates.data(), int(taps.size()), mBandWidth, sdf.data());
+        mDeviceGrid, mDeviceUDF, d_certifiedMasks, mHasCandidates.data(), int(taps.size()), mBandWidth);
     cudaCheckError();
-    return sdf;
 }// SignCertifier<BuildT, ResourceT>::recomputeInsideDistances
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

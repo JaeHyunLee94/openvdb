@@ -442,10 +442,12 @@ active voxel `p` gets
 φ(p) = -min over certified V of (|p - V| - d_V),   clamped to [-W, 0]
 ```
 
-in voxel units, written to the SDF sidecar as `φ(p)·h`. `d_V` is the input UDF of `V`. Certified
+in voxel units, written over the UDF of `p` as `φ(p)·h`. `d_V` is the input UDF of `V`. Certified
 voxels keep `+udf`, which is already their exact distance to `∂O` (the Property section of
 `NewDistancingApproach.md`). So the pass reads the UDF only at certified voxels and never uses the
-UDF of `p` itself. It is one pass with no iteration: the certified set is final.
+UDF of `p` itself, and it writes only at the others: no thread reads a value another writes, which
+is why the pass works in place, with no second array (`SignCertifier::signDistances()`). It is one
+pass with no iteration: the certified set is final.
 
 ### 14.2 How far to look, and when to stop
 

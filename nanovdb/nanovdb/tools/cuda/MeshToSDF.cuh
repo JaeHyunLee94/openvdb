@@ -654,8 +654,7 @@ void MeshToSDF<BuildT, ResourceT>::signByBallCertification(const GridT* dGrid, f
 
     CertifierT certifier(dGrid, dSDF, seedMasks.data(), mStream, *mResource);
     certifier.setBandWidth(mBandWidth);
-    const auto signedDistances = certifier.getCertifiedMasksAndSDF().second;
-    cudaCheck(cudaMemcpyAsync(dSDF, signedDistances.data(), signedDistances.size_bytes(), cudaMemcpyDeviceToDevice, mStream));
+    certifier.signDistances(); // writes the signed distances over dSDF
 } // MeshToSDF<BuildT, ResourceT>::signByBallCertification
 
 //-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

@@ -4640,11 +4640,12 @@ TEST(TestNanoVDBCUDA, SignCertifierSphere)
         return host;
     };
     const auto* d_grid = reinterpret_cast<const nanovdb::NanoGrid<BuildT>*>(deviceGrid.data());
-    auto [deviceMasks, deviceSDF] = CertifierT(d_grid, deviceUDF.data(), deviceSeeds.data()).getCertifiedMasksAndSDF();
     CertifierT pedanticCertifier(d_grid, deviceUDF.data(), deviceSeeds.data());
     pedanticCertifier.setPedantic();
-    const auto byDefault = download(deviceMasks), byPedantic = download(pedanticCertifier.getCertifiedMasks());
-    const auto sdf = download(deviceSDF);
+    const auto byPedantic = download(pedanticCertifier.getCertifiedMasks());
+    // Last, since it writes the signed distances over deviceUDF
+    const auto byDefault = download(CertifierT(d_grid, deviceUDF.data(), deviceSeeds.data()).signDistances());
+    const auto sdf = download(deviceUDF);
 
     // Soundness: no inside voxel is certified. Completeness: every outside voxel with udf > 0.1 is certified; closer
     // to the surface (below about 0.04 on a plane) a ball can be too small to overlap a certified one, and 0.1 also
